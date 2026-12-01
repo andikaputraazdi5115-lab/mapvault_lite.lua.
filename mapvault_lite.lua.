@@ -1,0 +1,593 @@
+--[[ MAPVAULT Lite - Salin & Impor Map (Delta Executor)
+Jalankan: loadstring(game:HttpGet("URL_RAW_KAMU"))()
+Hasil tersimpan di folder workspace Delta. ]]
+local TS, UIS, Pl = game:GetService("TweenService"), game:GetService("UserInputService"), game:GetService("Players")
+local byte, sub, unpack, pack = string.byte, string.sub, string.unpack, string.pack
+
+-- ===== pembaca RBXM/RBXL (untuk verifikasi & pemulihan script) =====
+local function lz4(s)
+	local out, o, i, n = {}, 0, 1, #s
+	while i <= n do
+		local t = byte(s, i); i += 1
+		local l = t // 16
+		if l == 15 then local b repeat b = byte(s, i); i += 1; l += b until b ~= 255 end
+		for k = 0, l - 1 do o += 1; out[o] = byte(s, i + k) end
+		i += l
+		if i > n then break end
+		local off = byte(s, i) + byte(s, i + 1) * 256; i += 2
+		local m = t % 16
+		if m == 15 then local b repeat b = byte(s, i); i += 1; m += b until b ~= 255 end
+		for k = 1, m + 4 do o += 1; out[o] = out[o - off] end
+	end
+	local p = {}
+	for a = 1, o, 4000 do p[#p + 1] = string.char(table.unpack(out, a, math.min(a + 3999, o))) end
+	return table.concat(p)
+end
+local function u8(r) r.p += 1 return byte(r.s, r.p - 1) end
+local function u32(r) r.p += 4 return (unpack("<I4", r.s, r.p - 4)) end
+local function str(r) local l = u32(r) r.p += l return sub(r.s, r.p - l, r.p - 1) end
+local function refs(r, n)
+	local s, b, t, prev = r.s, r.p, {}, 0
+	for k = 1, n do
+		local v = byte(s, b + k - 1) * 16777216 + byte(s, b + n + k - 1) * 65536 + byte(s, b + 2 * n + k - 1) * 256 + byte(s, b + 3 * n + k - 1)
+		prev += (v % 2 == 0) and v // 2 or -((v + 1) // 2)
+		t[k] = prev
+	end
+	r.p += 4 * n
+	return t
+end
+local SC = {Script = true, LocalScript = true, ModuleScript = true}
+-- true bila isi script kosong / hasil decompile gagal (mis. "Not found.")
+local function bad(s)
+	if not s or #s == 0 then return true end
+	local h = s:sub(1, 160):lower()
+	if #s < 60 and h:match("^%s*not found%.?%s*$") then return true end
+	return h:find("decompil") ~= nil and (h:find("fail") ~= nil or h:find("error") ~= nil)
+end
+
+-- return map "path#urutan" -> {class, source}, total script, script berisi kode
+local function readScripts(data)
+	assert(sub(data, 1, 8) == "<roblox!", "Bukan file RBXM/RBXL biner")
+	local cls, nodes, roots, p = {}, {}, {}, 33
+	while p <= #data do
+		local name = sub(data, p, p + 3)
+		local cl, ul = unpack("<I4I4", data, p + 4)
+		p += 16
+		local ch
+		if cl == 0 then ch = sub(data, p, p + ul - 1); p += ul else ch = lz4(sub(data, p, p + cl - 1)); p += cl end
+		if name == "END\0" then break end
+		local r = {s = ch, p = 1}
+		if name == "INST" then
+			local id, cn = u32(r), str(r); u8(r)
+			local rf = refs(r, u32(r))
+			cls[id] = {cn, rf}
+			for _, x in ipairs(rf) do nodes[x] = {cls = cn, kids = {}} end
+		elseif name == "PROP" then
+			local c, pn, ty = cls[u32(r)], str(r), u8(r)
+			if c and ty == 1 and (pn == "Name" or pn == "Source") then
+				for _, x in ipairs(c[2]) do nodes[x][pn == "Name" and "name" or "src"] = str(r) end
+			end
+		elseif name == "PRNT" then
+			u8(r)
+			local n = u32(r)
+			local kids, pars = refs(r, n), refs(r, n)
+			for k = 1, n do
+				local c, pa = nodes[kids[k]], pars[k]
+				if c then
+					if nodes[pa] then table.insert(nodes[pa].kids, c) else roots[#roots + 1] = c end
+				end
+			end
+		end
+	end
+	local out, total, with = {}, 0, 0
+	local function walk(list, prefix, pp)
+		local seen = {}
+		for _, nd in ipairs(list) do
+			local nm = nd.name or nd.cls
+			seen[nm] = (seen[nm] or 0) + 1
+			local key = prefix .. "/" .. nm .. "#" .. seen[nm]
+			local full = pp == "" and nm or (pp .. "." .. nm)
+			if SC[nd.cls] then
+				total += 1
+				if not bad(nd.src) then with += 1 end
+				out[key] = {nd.cls, nd.src or "", full}
+			end
+			walk(nd.kids, key, full)
+		end
+	end
+	walk(roots, "", "")
+	return out, total, with
+end
+
+-- ===== helper script =====
+local function timeout(fn, secs)
+	local done, ok, res = false
+	task.spawn(function() ok, res = pcall(fn); done = true end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < secs do task.wait(0.05) end
+	if not done then return false end
+	return ok, res
+end
+local function getSource(s)
+	local ok, src = pcall(function() return s.Source end)
+	if ok and type(src) == "string" and not bad(src) then return src end
+	if typeof(decompile) == "function" then
+		local ok2, d = timeout(function() return decompile(s) end, 10)
+		if ok2 and type(d) == "string" and not bad(d) then return d end
+	end
+end
+local function setSource(i, src)
+	if typeof(setscriptsource) == "function" and pcall(setscriptsource, i, src) then return true end
+	if typeof(sethiddenproperty) == "function" and pcall(sethiddenproperty, i, "Source", src) then return true end
+	return (pcall(function() i.Source = src end))
+end
+local function clean(s) return ((s:gsub("[^%w%-_ ]", "_"))) end
+local function fmt(t) return string.format("%02d:%02d", math.floor(t / 60), math.floor(t % 60)) end
+local function keyed(list, prefix, out)
+	local seen = {}
+	for _, i in ipairs(list) do
+		seen[i.Name] = (seen[i.Name] or 0) + 1
+		local k = prefix .. "/" .. i.Name .. "#" .. seen[i.Name]
+		out[k] = i
+		keyed(i:GetChildren(), k, out)
+	end
+end
+local function backup(folder, items)
+	if typeof(makefolder) ~= "function" or typeof(writefile) ~= "function" then return 0 end
+	pcall(makefolder, folder)
+	local m, n = {}, 0
+	for i, it in ipairs(items) do
+		local f
+		if not bad(it.src) then
+			local fn = string.format("%s/%04d_%s.lua", folder, i, clean(it.inst.Name))
+			if pcall(writefile, fn, it.src) then n += 1; f = fn end
+		end
+		m[#m + 1] = (f or "-") .. " | " .. it.path .. " | " .. it.class
+	end
+	pcall(writefile, folder .. "/_manifest.txt", table.concat(m, "\n"))
+	return n
+end
+
+-- ===== UI kit =====
+local P = {bg = Color3.fromRGB(12, 14, 22), panel = Color3.fromRGB(19, 22, 34), card = Color3.fromRGB(26, 30, 46),
+	c2 = Color3.fromRGB(35, 40, 62), line = Color3.fromRGB(48, 55, 82), a1 = Color3.fromRGB(124, 92, 255),
+	a2 = Color3.fromRGB(0, 205, 255), tx = Color3.fromRGB(236, 239, 250), mut = Color3.fromRGB(140, 149, 178)}
+local FB, FM, FC, XL = Enum.Font.GothamBold, Enum.Font.GothamMedium, Enum.Font.Code, Enum.TextXAlignment.Left
+local function tw(o, p) TS:Create(o, TweenInfo.new(0.15), p):Play() end
+local function new(c, p, par)
+	local o = Instance.new(c)
+	for k, v in pairs(p) do o[k] = v end
+	o.Parent = par
+	return o
+end
+local function rnd(o, r) new("UICorner", {CornerRadius = UDim.new(0, r or 10)}, o) return o end
+local function edge(o) new("UIStroke", {Color = P.line, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, o) end
+local function grad(o) new("UIGradient", {Color = ColorSequence.new(P.a1, P.a2), Rotation = 20}, o) end
+local function lbl(par, t, sz, col, font, pos, size)
+	return new("TextLabel", {BackgroundTransparency = 1, Text = t, TextSize = sz, TextColor3 = col or P.tx, Font = font or FM,
+		TextXAlignment = XL, TextTruncate = Enum.TextTruncate.AtEnd, Position = pos or UDim2.new(), Size = size or UDim2.new(1, 0, 1, 0)}, par)
+end
+local function btn(par, t, pos, size, prim)
+	local b = rnd(new("TextButton", {Text = t, TextSize = 13, Font = FB, TextColor3 = P.tx, AutoButtonColor = false,
+		BackgroundColor3 = prim and Color3.new(1, 1, 1) or P.c2, Position = pos, Size = size}, par))
+	if prim then grad(b) else edge(b) end
+	return b
+end
+local function switch(par, y, text, on)
+	local row = new("Frame", {BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, y), Size = UDim2.new(1, -24, 0, 30)}, par)
+	lbl(row, text, 13, P.tx, FM, UDim2.new(), UDim2.new(1, -56, 1, 0))
+	local tr = rnd(new("TextButton", {Text = "", AutoButtonColor = false, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.new(0, 42, 0, 22), BackgroundColor3 = P.c2}, row), 11)
+	local kn = rnd(new("Frame", {Size = UDim2.new(0, 16, 0, 16), BackgroundColor3 = P.tx, Position = UDim2.new(0, 3, 0.5, -8)}, tr), 8)
+	local st = {on = on}
+	local function paint()
+		tw(kn, {Position = st.on and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)})
+		tw(tr, {BackgroundColor3 = st.on and P.a1 or P.c2})
+	end
+	paint()
+	tr.MouseButton1Click:Connect(function() st.on = not st.on; paint() end)
+	return st
+end
+local function column(par, pos, size)
+	local sf = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Position = pos, Size = size,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, par)
+	new("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, sf)
+	return sf
+end
+local function card(col, h, order)
+	local f = rnd(new("Frame", {BackgroundColor3 = P.card, Size = UDim2.new(1, -6, 0, h), LayoutOrder = order}, col), 12)
+	edge(f)
+	return f
+end
+local function logBox(par)
+	local sf = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 10, 0, 10),
+		Size = UDim2.new(1, -20, 1, -20), AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, par)
+	local l = new("TextLabel", {BackgroundTransparency = 1, RichText = true, TextWrapped = true, TextXAlignment = XL,
+		TextYAlignment = Enum.TextYAlignment.Top, AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, -6, 0, 0),
+		Font = FC, TextSize = 12, TextColor3 = P.mut, Text = ""}, sf)
+	local lines, col = {}, {ok = "#50dc96", err = "#ff6478", warn = "#ffbe50"}
+	local api = {}
+	function api.add(m, k)
+		m = m:gsub("&", "&amp;"):gsub("<", "&lt;")
+		lines[#lines + 1] = string.format('<font color="%s">%s</font>', col[k or ""] or "#8c95b2", m)
+		if #lines > 60 then table.remove(lines, 1) end
+		l.Text = table.concat(lines, "\n")
+		task.defer(function() sf.CanvasPosition = Vector2.new(0, 1e6) end)
+	end
+	function api.clear() lines = {}; l.Text = "" end
+	return api
+end
+
+-- ===== window =====
+local host
+do
+	local ok, h = pcall(function() return gethui() end)
+	if ok and h then host = h else
+		local ok2, c = pcall(function() return game:GetService("CoreGui") end)
+		host = ok2 and c or Pl.LocalPlayer:WaitForChild("PlayerGui")
+	end
+end
+local old = host:FindFirstChild("MapVaultUI")
+if old then old:Destroy() end
+local gui = new("ScreenGui", {Name = "MapVaultUI", ResetOnSpawn = false, DisplayOrder = 999, IgnoreGuiInset = true}, host)
+local main = rnd(new("Frame", {BackgroundColor3 = P.bg, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromScale(0.7, 0.84), ClipsDescendants = true}, gui), 16)
+edge(main)
+local top = new("Frame", {BackgroundColor3 = P.panel, Size = UDim2.new(1, 0, 0, 46)}, main)
+grad(rnd(new("Frame", {BackgroundColor3 = Color3.new(1, 1, 1), Position = UDim2.new(0, 14, 0.5, -10), Size = UDim2.new(0, 20, 0, 20)}, top), 6))
+lbl(top, "MAPVAULT", 15, P.tx, FB, UDim2.new(0, 44, 0, 0), UDim2.new(0.3, 0, 1, 0))
+local bX = btn(top, "X", UDim2.new(1, -42, 0.5, -14), UDim2.new(0, 30, 0, 28))
+local bM = btn(top, "-", UDim2.new(1, -78, 0.5, -14), UDim2.new(0, 30, 0, 28))
+local pill = rnd(new("TextButton", {Text = "MV", TextSize = 13, Font = FB, TextColor3 = P.tx, BackgroundColor3 = Color3.new(1, 1, 1),
+	AutoButtonColor = false, Position = UDim2.new(0, 14, 0, 70), Size = UDim2.new(0, 44, 0, 44), Visible = false}, gui), 22)
+grad(pill)
+bM.MouseButton1Click:Connect(function() main.Visible = false; pill.Visible = true end)
+pill.MouseButton1Click:Connect(function() main.Visible = true; pill.Visible = false end)
+bX.MouseButton1Click:Connect(function() gui:Destroy() end)
+
+local drag, ds, sp
+local function ptr(i) return i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 end
+top.InputBegan:Connect(function(i) if ptr(i) then drag, ds, sp = true, i.Position, main.Position end end)
+local c1 = UIS.InputChanged:Connect(function(i)
+	if drag and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+		local d = i.Position - ds
+		main.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+	end
+end)
+local c2 = UIS.InputEnded:Connect(function(i) if ptr(i) then drag = false end end)
+gui.Destroying:Connect(function() c1:Disconnect(); c2:Disconnect() end)
+
+local pages, tabs = {}, {}
+local function addTab(key, text, x)
+	pages[key] = new("Frame", {BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 56), Size = UDim2.new(1, -24, 1, -64), Visible = false}, main)
+	tabs[key] = btn(top, text, UDim2.new(0.5, x, 0.5, -14), UDim2.new(0, 100, 0, 28))
+	tabs[key].MouseButton1Click:Connect(function()
+		for k, p in pairs(pages) do p.Visible = k == key; tabs[k].BackgroundColor3 = k == key and P.a1 or P.c2 end
+	end)
+	return pages[key]
+end
+local pgC, pgI, pgS = addTab("c", "SALIN", -156), addTab("i", "IMPOR", -52), addTab("s", "SCRIPT", 52)
+pgC.Visible = true; tabs.c.BackgroundColor3 = P.a1
+
+-- ===== halaman SALIN =====
+local names = {"Workspace", "Lighting", "MaterialService", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
+	"StarterPack", "StarterPlayer", "SoundService", "Teams", "TextChatService", "Chat", "Players", "ServerScriptService", "ServerStorage"}
+local svcs, sel = {}, {}
+for _, n in ipairs(names) do
+	local ok, s = pcall(game.GetService, game, n)
+	if ok and s then svcs[#svcs + 1] = {name = n, inst = s}; sel[n] = n ~= "Players" end
+end
+local L = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(0.4, -6, 1, 0),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, pgC)
+new("UIListLayout", {Padding = UDim.new(0, 6)}, L)
+for _, s in ipairs(svcs) do
+	local row = rnd(new("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = P.card, Size = UDim2.new(1, -6, 0, 50)}, L), 12)
+	edge(row)
+	lbl(row, s.name, 14, P.tx, FB, UDim2.new(0, 12, 0, 6), UDim2.new(1, -50, 0, 20))
+	s.cnt = lbl(row, "memindai...", 11, P.mut, nil, UDim2.new(0, 12, 0, 27), UDim2.new(1, -50, 0, 16))
+	s.dot = rnd(new("Frame", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.new(0, 22, 0, 22),
+		BackgroundColor3 = sel[s.name] and P.a1 or P.c2}, row), 11)
+	row.MouseButton1Click:Connect(function()
+		sel[s.name] = not sel[s.name]
+		tw(s.dot, {BackgroundColor3 = sel[s.name] and P.a1 or P.c2})
+	end)
+	task.spawn(function()
+		local ok, d = pcall(function() return s.inst:GetDescendants() end)
+		local n = ok and #d or 0
+		s.cnt.Text = n == 0 and ((s.name:find("^Server") and "kosong (server-only)") or "kosong") or (n .. " item")
+	end)
+end
+
+local R = column(pgC, UDim2.new(0.4, 6, 0, 0), UDim2.new(0.6, -6, 1, 0))
+local nc = card(R, 66, 1)
+lbl(nc, "NAMA FILE", 10, P.mut, FB, UDim2.new(0, 12, 0, 7), UDim2.new(1, -24, 0, 14))
+local nameBox = rnd(new("TextBox", {Text = "MapCopy", PlaceholderText = "Nama map", TextSize = 14, Font = FM, TextColor3 = P.tx,
+	BackgroundColor3 = P.bg, ClearTextOnFocus = false, TextXAlignment = XL, Position = UDim2.new(0, 12, 0, 27), Size = UDim2.new(1, -24, 0, 30)}, nc), 8)
+new("UIPadding", {PaddingLeft = UDim.new(0, 10)}, nameBox)
+local oc = card(R, 118, 2)
+local oDec, oBak, oNil = switch(oc, 6, "Decompile script", true), switch(oc, 40, "Cadangkan script ke file", true), switch(oc, 74, "Sertakan nil instances", false)
+local sc = card(R, 80, 3)
+local stT = lbl(sc, "Siap. Pilih service lalu tekan Mulai.", 12, P.tx, FM, UDim2.new(0, 12, 0, 8), UDim2.new(1, -24, 0, 18))
+local barBg = rnd(new("Frame", {BackgroundColor3 = P.bg, Position = UDim2.new(0, 12, 0, 36), Size = UDim2.new(1, -24, 0, 10)}, sc), 5)
+local fill = rnd(new("Frame", {BackgroundColor3 = Color3.new(1, 1, 1), Size = UDim2.new(0, 0, 1, 0)}, barBg), 5)
+grad(fill)
+local pctL = lbl(sc, "0%", 11, P.mut, FB, UDim2.new(0, 12, 0, 52), UDim2.new(0.5, 0, 0, 18))
+local timL = lbl(sc, "00:00", 11, P.mut, FB, UDim2.new(0.5, 0, 0, 52), UDim2.new(0.5, -12, 0, 18))
+timL.TextXAlignment = Enum.TextXAlignment.Right
+local function prog(p) tw(fill, {Size = UDim2.new(math.clamp(p, 0, 1), 0, 1, 0)}); pctL.Text = math.floor(p * 100) .. "%" end
+local bGo = btn(R, "MULAI SALIN", UDim2.new(), UDim2.new(1, -6, 0, 46), true)
+bGo.LayoutOrder = 4
+local logC = logBox(card(R, 170, 5))
+
+local busy = false
+bGo.MouseButton1Click:Connect(function()
+	if busy then return end
+	if typeof(saveinstance) ~= "function" then logC.add("Executor tidak punya saveinstance.", "err") return end
+	local picked = {}
+	for _, s in ipairs(svcs) do if sel[s.name] then picked[#picked + 1] = s.inst end end
+	if #picked == 0 then logC.add("Pilih minimal satu service.", "warn") return end
+	busy = true
+	logC.clear(); prog(0)
+	local base = clean(nameBox.Text ~= "" and nameBox.Text or "MapCopy")
+	local fname = base .. ".rbxl"
+	local t0, run, saving = os.clock(), true, false
+	task.spawn(function()
+		while run do
+			local t = os.clock() - t0
+			timL.Text = fmt(t)
+			if saving then prog(0.4 + 0.55 * (1 - math.exp(-t / 30))) end
+			task.wait(0.4)
+		end
+	end)
+	task.spawn(function()
+		if oBak.on or oDec.on then
+			stT.Text = "Memeriksa script..."
+			local list, items, cnt = {}, {}, {ok = 0, empty = 0, fail = 0}
+			for _, s in ipairs(svcs) do
+				if sel[s.name] then
+					local ok, d = pcall(function() return s.inst:GetDescendants() end)
+					if ok then for _, v in ipairs(d) do if v:IsA("LuaSourceContainer") then list[#list + 1] = v end end end
+				end
+			end
+			for i, inst in ipairs(list) do
+				local src = getSource(inst)
+				local st = src and (#src > 0 and "ok" or "empty") or "fail"
+				cnt[st] += 1
+				local okp, path = pcall(function() return inst:GetFullName() end)
+				items[i] = {inst = inst, src = src or "", path = okp and path or inst.Name, class = inst.ClassName}
+				prog(i / #list * 0.4)
+				if i % 4 == 0 then task.wait() end
+			end
+			logC.add(string.format("Script %d: terbaca %d, kosong %d, gagal %d", #list, cnt.ok, cnt.empty, cnt.fail), cnt.fail > 0 and "warn" or "ok")
+			if cnt.fail > 0 then logC.add("Yang gagal biasanya script server (tidak ada di client) atau gagal didecompile.", "warn") end
+			if oBak.on and #list > 0 then
+				local n = backup(base .. "_scripts", items)
+				logC.add(n .. " script dicadangkan ke folder " .. base .. "_scripts", n > 0 and "ok" or "warn")
+			end
+		end
+		prog(0.4)
+		stT.Text = "Menyimpan map... jangan tutup game"
+		logC.add("Menyimpan " .. fname .. " ...")
+		saving = true
+		local function o(x)
+			local t = {ExtraInstances = picked, Decompile = oDec.on, DecompileTimeout = 30, NilInstances = oNil.on, ReadMe = false}
+			for k, v in pairs(x) do t[k] = v end
+			return t
+		end
+		local tries = {
+			function() return saveinstance(o({FileName = fname, Mode = "invalid", Binary = true})) end,
+			function() return saveinstance(o({FileName = base, Mode = "invalid", Binary = true})) end,
+			function() return saveinstance(game, fname, o({})) end,
+			function() return saveinstance(o({FileName = fname})) end,
+			function() return saveinstance() end,
+		}
+		local ok, err
+		for i, fn in ipairs(tries) do
+			ok, err = pcall(fn)
+			if ok then break end
+			logC.add("Cara simpan " .. i .. " gagal, mencoba lagi...", "warn")
+		end
+		saving = false
+		if ok then
+			local path
+			if typeof(isfile) == "function" then
+				for _, p in ipairs({fname, base .. ".rbxl", base}) do
+					local a, b = pcall(isfile, p)
+					if a and b then path = p break end
+				end
+			end
+			if path then
+				local okr, data = pcall(readfile, path)
+				logC.add(string.format("File ditemukan: %s (%d KB)", path, okr and #data // 1024 or 0), "ok")
+				if okr then
+					local okv, _, total, with = pcall(readScripts, data)
+					if okv then
+						logC.add(total == 0 and "Verifikasi: tidak ada script di file." or
+							string.format("Verifikasi: %d script di file, %d berisi kode", total, with), (total > 0 and with == total) and "ok" or "warn")
+					end
+				end
+			else
+				logC.add("Selesai, tapi file tidak terdeteksi. Cek folder workspace Delta.", "warn")
+			end
+			prog(1); stT.Text = "Selesai"
+		else
+			logC.add("Gagal: " .. tostring(err), "err"); stT.Text = "Gagal menyimpan"
+		end
+		run = false
+		timL.Text = fmt(os.clock() - t0)
+		busy = false
+	end)
+end)
+
+-- ===== halaman IMPOR =====
+local IL = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 0, 0, 38), Size = UDim2.new(0.4, -6, 1, -38),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, pgI)
+new("UIListLayout", {Padding = UDim.new(0, 6)}, IL)
+local bRef = btn(pgI, "Muat ulang daftar", UDim2.new(), UDim2.new(0.4, -6, 0, 30))
+local IR = column(pgI, UDim2.new(0.4, 6, 0, 0), UDim2.new(0.6, -6, 1, 0))
+local cc = card(IR, 56, 1)
+lbl(cc, "FILE TERPILIH", 10, P.mut, FB, UDim2.new(0, 12, 0, 7), UDim2.new(1, -24, 0, 14))
+local chL = lbl(cc, "(belum dipilih)", 14, P.tx, FB, UDim2.new(0, 12, 0, 26), UDim2.new(1, -24, 0, 22))
+local ic = card(IR, 84, 2)
+local iRes, iBak = switch(ic, 6, "Pulihkan isi script", true), switch(ic, 44, "Cadangkan script ke file", true)
+local bChk = btn(IR, "PERIKSA ISI FILE", UDim2.new(), UDim2.new(1, -6, 0, 40))
+bChk.LayoutOrder = 3
+local bImp = btn(IR, "IMPOR KE WORKSPACE", UDim2.new(), UDim2.new(1, -6, 0, 46), true)
+bImp.LayoutOrder = 4
+local logI = logBox(card(IR, 190, 5))
+
+local chosen
+local function loadFiles()
+	for _, c in ipairs(IL:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	if typeof(listfiles) ~= "function" then logI.add("Executor tidak punya listfiles.", "err") return end
+	local ok, files = pcall(listfiles, "")
+	if not ok or type(files) ~= "table" then ok, files = pcall(listfiles, ".") end
+	if not ok or type(files) ~= "table" then logI.add("listfiles gagal.", "err") return end
+	local n = 0
+	for _, f in ipairs(files) do
+		local low = tostring(f):lower()
+		if low:match("%.rbxm$") or low:match("%.rbxl$") then
+			n += 1
+			local short = tostring(f):match("[^/\\]+$") or tostring(f)
+			local b = rnd(new("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = P.card, Size = UDim2.new(1, -6, 0, 42)}, IL), 12)
+			edge(b)
+			lbl(b, short, 13, P.tx, FM, UDim2.new(0, 12, 0, 0), UDim2.new(1, -24, 1, 0))
+			b.MouseButton1Click:Connect(function() chosen = f; chL.Text = short end)
+		end
+	end
+	logI.add(n == 0 and "Tidak ada file .rbxm/.rbxl di folder workspace." or (n .. " file ditemukan. Pilih salah satu."), n == 0 and "warn" or nil)
+end
+bRef.MouseButton1Click:Connect(loadFiles)
+loadFiles()
+
+local function readChosen()
+	if not chosen then logI.add("Pilih file dulu.", "warn") return end
+	local ok, data = pcall(readfile, chosen)
+	if not ok or type(data) ~= "string" then logI.add("Gagal membaca file: " .. tostring(data), "err") return end
+	return data
+end
+bChk.MouseButton1Click:Connect(function()
+	local data = readChosen()
+	if not data then return end
+	local ok, _, total, with = pcall(readScripts, data)
+	if not ok then logI.add("Gagal memeriksa: " .. tostring(_), "err") return end
+	logI.add(string.format("%d KB | %d script | %d berisi kode", #data // 1024, total, with), (total > 0 and with == total) and "ok" or "warn")
+	if total > with then logI.add("Ada script kosong di file ini: saat disalin, kodenya tidak terbaca.", "warn") end
+end)
+
+local importing = false
+bImp.MouseButton1Click:Connect(function()
+	if importing then return end
+	local data = readChosen()
+	if not data then return end
+	importing = true
+	task.spawn(function()
+		logI.add("Mengimpor...")
+		local okM, map = pcall(readScripts, data)
+		if not okM then map = {} end
+		local ok, objs = pcall(function()
+			local l = game:GetObjects(getcustomasset(chosen))
+			for _, v in ipairs(l) do v.Parent = workspace end
+			return l
+		end)
+		if not ok or type(objs) ~= "table" or #objs == 0 then
+			logI.add("Gagal impor: " .. tostring(objs), "err")
+			importing = false
+			return
+		end
+		logI.add(#objs .. " objek diimpor.", "ok")
+		local live, items, withCode = {}, {}, 0
+		keyed(objs, "", live)
+		for key, rec in pairs(map) do
+			local inst = live[key]
+			if inst and inst:IsA("LuaSourceContainer") then
+				items[#items + 1] = {inst = inst, src = rec[2], path = inst:GetFullName(), class = rec[1]}
+				if not bad(rec[2]) then withCode += 1 end
+			end
+		end
+		logI.add(string.format("Script cocok: %d (berisi kode %d)", #items, withCode), #items > 0 and "ok" or "warn")
+		if iBak.on and #items > 0 then
+			local folder = clean(((tostring(chosen):match("[^/\\]+$") or "import"):gsub("%.%w+$", ""))) .. "_scripts"
+			local n = backup(folder, items)
+			logI.add(n .. " script dicadangkan ke folder " .. folder, n > 0 and "ok" or "warn")
+		end
+		if iRes.on and #items > 0 then
+			local done = 0
+			for i, it in ipairs(items) do
+				if not bad(it.src) and setSource(it.inst, it.src) then done += 1 end
+				if i % 50 == 0 then task.wait() end
+			end
+			logI.add(string.format("Isi script dipulihkan: %d dari %d", done, withCode), done == withCode and "ok" or "warn")
+			if done < withCode then logI.add("Executor belum bisa mengisi Source. Kode aman di folder cadangan.", "warn") end
+		end
+		logI.add("Kode script bisa dibaca di tab SCRIPT (viewer Dex memang bisa menampilkan Not found).", "ok")
+		logI.add("Selesai.", "ok")
+		importing = false
+	end)
+end)
+
+-- ===== halaman SCRIPT: baca kode langsung dari file =====
+local SL = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 0, 0, 38), Size = UDim2.new(0.4, -6, 1, -38),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, pgS)
+new("UIListLayout", {Padding = UDim.new(0, 4)}, SL)
+local bLoad = btn(pgS, "MUAT DARI FILE", UDim2.new(), UDim2.new(0.4, -6, 0, 30), true)
+local vc = rnd(new("Frame", {BackgroundColor3 = P.card, Position = UDim2.new(0.4, 6, 0, 0), Size = UDim2.new(0.6, -6, 1, -52)}, pgS), 12)
+edge(vc)
+local vHead = lbl(vc, "Pilih file di tab IMPOR, lalu tekan MUAT DARI FILE", 12, P.mut, FM, UDim2.new(0, 12, 0, 6), UDim2.new(1, -24, 0, 18))
+local vs = rnd(new("ScrollingFrame", {BackgroundColor3 = P.bg, BorderSizePixel = 0, Position = UDim2.new(0, 10, 0, 30), Size = UDim2.new(1, -20, 1, -40),
+	AutomaticCanvasSize = Enum.AutomaticSize.XY, CanvasSize = UDim2.new(), ScrollBarThickness = 4}, vc), 8)
+local vt = new("TextBox", {BackgroundTransparency = 1, MultiLine = true, TextEditable = false, ClearTextOnFocus = false, TextWrapped = false,
+	TextXAlignment = XL, TextYAlignment = Enum.TextYAlignment.Top, Font = FC, TextSize = 12, TextColor3 = P.tx,
+	AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.new(0, 10, 0, 10), Text = ""}, vs)
+local bCp = btn(pgS, "SALIN", UDim2.new(0.4, 6, 1, -44), UDim2.new(0.2, -4, 0, 40))
+local bSv = btn(pgS, "SIMPAN .LUA", UDim2.new(0.6, 4, 1, -44), UDim2.new(0.2, -4, 0, 40))
+local bRn = btn(pgS, "JALANKAN", UDim2.new(0.8, 4, 1, -44), UDim2.new(0.2, -4, 0, 40), true)
+
+local cur
+local function show(it)
+	cur = it
+	local b = bad(it.src)
+	vHead.Text = it.path .. "  |  " .. it.cls .. (b and "  |  KOSONG/GAGAL" or ("  |  " .. #it.src .. " karakter"))
+	if b then vt.Text = "-- isi script ini kosong / gagal didecompile saat disalin"
+	elseif #it.src > 20000 then vt.Text = it.src:sub(1, 20000) .. "\n-- ... dipotong, ambil lengkap lewat SIMPAN .LUA"
+	else vt.Text = it.src end
+end
+bLoad.MouseButton1Click:Connect(function()
+	if not chosen then vHead.Text = "Pilih file di tab IMPOR dulu." return end
+	local okf, data = pcall(readfile, chosen)
+	if not okf then vHead.Text = "Gagal membaca file." return end
+	local ok, map = pcall(readScripts, data)
+	if not ok then vHead.Text = "Gagal: " .. tostring(map) return end
+	local arr = {}
+	for _, rec in pairs(map) do arr[#arr + 1] = {cls = rec[1], src = rec[2], path = rec[3]} end
+	table.sort(arr, function(a, b) return a.path < b.path end)
+	for _, c in ipairs(SL:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	local good = 0
+	for _, it in ipairs(arr) do
+		local isBad = bad(it.src)
+		if not isBad then good += 1 end
+		local r = rnd(new("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = P.card, Size = UDim2.new(1, -6, 0, 40)}, SL), 10)
+		edge(r)
+		rnd(new("Frame", {BackgroundColor3 = isBad and Color3.fromRGB(255, 100, 120) or Color3.fromRGB(80, 220, 150),
+			Position = UDim2.new(0, 8, 0.5, -4), Size = UDim2.new(0, 8, 0, 8)}, r), 4)
+		lbl(r, it.path:match("[^%.]+$") or it.path, 12, P.tx, FB, UDim2.new(0, 22, 0, 3), UDim2.new(1, -28, 0, 17))
+		lbl(r, it.path, 10, P.mut, nil, UDim2.new(0, 22, 0, 21), UDim2.new(1, -28, 0, 14))
+		r.MouseButton1Click:Connect(function() show(it) end)
+	end
+	vHead.Text = string.format("%d script di file, %d berisi kode. Pilih satu untuk dibaca.", #arr, good)
+	vt.Text = ""
+end)
+bCp.MouseButton1Click:Connect(function()
+	if not cur then return end
+	vHead.Text = (typeof(setclipboard) == "function" and pcall(setclipboard, cur.src)) and "Tersalin ke clipboard." or "Executor tidak punya setclipboard, pakai SIMPAN .LUA."
+end)
+bSv.MouseButton1Click:Connect(function()
+	if not cur then return end
+	local fn = "script_" .. clean(cur.path:match("[^%.]+$") or "script") .. ".lua"
+	vHead.Text = (typeof(writefile) == "function" and pcall(writefile, fn, cur.src)) and ("Tersimpan: " .. fn) or "Gagal menyimpan."
+end)
+bRn.MouseButton1Click:Connect(function()
+	if not cur or bad(cur.src) then return end
+	local fn, err = loadstring(cur.src)
+	if fn then task.spawn(fn); vHead.Text = "Dijalankan." else vHead.Text = "Error kompilasi: " .. tostring(err) end
+end)
